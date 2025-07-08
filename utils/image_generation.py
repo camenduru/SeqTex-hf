@@ -1,6 +1,8 @@
+import os
 import threading
 
 import cv2
+import gradio as gr
 import numpy as np
 import spaces
 import torch
@@ -12,12 +14,11 @@ from einops import rearrange
 from PIL import Image
 from torchvision.transforms import ToPILImage
 
-import gradio as gr
-
 from .controlnet_union import ControlNetModel_Union
 from .pipeline_controlnet_union_sd_xl import \
     StableDiffusionXLControlNetUnionPipeline
 from .render_utils import get_silhouette_image
+from utils.file_utils import load_tensor_from_file
 
 IMG_PIPE = None
 IMG_PIPE_LOCK = threading.Lock()
@@ -26,8 +27,9 @@ FLUX_PIPE = None
 FLUX_PIPE_LOCK = threading.Lock()
 FLUX_SUFFIX = None
 FLUX_NEGATIVE = None
+CPU_OFFLOAD = False
 
-def lazy_get_flux_pipe():
+def get_flux_pipe():
     """
     Lazy load the FLUX pipeline with ControlNet for image generation.
     """
@@ -44,16 +46,21 @@ def lazy_get_flux_pipe():
         controlnet_model_union = 'Shakker-Labs/FLUX.1-dev-ControlNet-Union-Pro-2.0'
         
         controlnet = FluxControlNetModel.from_pretrained(controlnet_model_union, torch_dtype=torch.bfloat16)
+        assert os.environ["SEQTEX_SPACE_TOKEN"] != "", "Please set the SEQTEX_SPACE_TOKEN environment variable with your Hugging Face token, which has access to black-forest-labs/FLUX.1-dev."
         FLUX_PIPE = FluxControlNetPipeline.from_pretrained(
             base_model, 
             controlnet=controlnet, 
-            torch_dtype=torch.bfloat16
+            torch_dtype=torch.bfloat16,
+            token=os.environ["SEQTEX_SPACE_TOKEN"]
         )
         # Use model CPU offload for better GPU utilization during inference
-        FLUX_PIPE.enable_model_cpu_offload()
+        if CPU_OFFLOAD:
+            FLUX_PIPE.enable_model_cpu_offload()
+        else:
+            FLUX_PIPE.to("cuda")
     return FLUX_PIPE
 
-def lazy_get_sdxl_pipe():
+def get_sdxl_pipe():
     """
     Lazy load the SDXL pipeline with ControlNet for image generation.
     """
@@ -74,8 +81,11 @@ def lazy_get_sdxl_pipe():
             torch_dtype=torch.float16,
             scheduler=eulera_scheduler,
         )
-        # Move pipeline to CUDA device
-        IMG_PIPE = IMG_PIPE.to("cuda")
+        # Use model CPU offload for better GPU utilization during inference
+        if CPU_OFFLOAD:
+            IMG_PIPE.enable_model_cpu_offload()
+        else:
+            IMG_PIPE.to("cuda")
     return IMG_PIPE
     
 
@@ -94,11 +104,11 @@ def generate_sdxl_condition(depth_img, normal_img, text_prompt, mask, seed=42, e
     :return: Generated image condition (e.g., PIL Image).
     """
     progress(0.1, desc="Loading SDXL pipeline...")
-    pipeline = lazy_get_sdxl_pipe()
+    pipeline = get_sdxl_pipe()
     progress(0.3, desc="SDXL pipeline loaded successfully.")
 
-    positive_prompt = text_prompt + ", photo-realistic style, high quality, 8K, highly detailed texture, soft lightning, uniform color, foreground"
-    negative_prompt = 'longbody, lowres, bad anatomy, bad hands, missing fingers, extra digit, fewer digits, cropped, worst quality, low quality'
+    positive_prompt = text_prompt + ", photo-realistic style, high quality, 8K, highly detailed texture, soft diffuse lighting, uniform lighting, flat lighting, even illumination, matte surface, low contrast, uniform color, foreground"
+    negative_prompt = 'longbody, lowres, bad anatomy, bad hands, missing fingers, extra digit, fewer digits, cropped, worst quality, low quality, harsh lighting, high contrast, bright highlights, specular reflections, shiny surface, glossy, reflective, strong shadows, dramatic lighting, spotlight, direct sunlight, glare, bloom, lens flare'
     
     img_generation_resolution = 1024  # SDXL performs better at 1024x1024
     image = pipeline(prompt=[positive_prompt]*1,
@@ -154,7 +164,7 @@ def generate_flux_condition(depth_img, text_prompt, mask, seed=42, edge_refineme
     :return: Generated image condition (PIL Image).
     """
     progress(0.1, desc="Loading FLUX pipeline...")
-    pipeline = lazy_get_flux_pipe()
+    pipeline = get_flux_pipe()
     progress(0.3, desc="FLUX pipeline loaded successfully.")
 
     # Enhanced prompt for better results
@@ -262,7 +272,7 @@ def refine_image_edges(rgb_tensor, mask_tensor):
     
     return refined_rgb_tensor
 
-@spaces.GPU(duration=120)
+@spaces.GPU()
 def generate_image_condition(position_imgs, normal_imgs, mask_imgs, w2c, text_prompt, selected_view="First View", seed=42, model="SDXL", edge_refinement=True, progress=gr.Progress()):
     """
     Generate the image condition based on the selected view's silhouette and text prompt.
@@ -278,6 +288,20 @@ def generate_image_condition(position_imgs, normal_imgs, mask_imgs, w2c, text_pr
     :param edge_refinement: Whether to apply edge refinement to smooth mask boundaries (default: True).
     :return: Generated condition image and status message.
     """
+    # If any input is a file path, load the tensor from file
+    if isinstance(position_imgs, str):
+        position_imgs = load_tensor_from_file(position_imgs, map_location="cuda")
+    if isinstance(normal_imgs, str):
+        normal_imgs = load_tensor_from_file(normal_imgs, map_location="cuda")
+    if isinstance(mask_imgs, str):
+        mask_imgs = load_tensor_from_file(mask_imgs, map_location="cuda")
+    if isinstance(w2c, str):
+        w2c = load_tensor_from_file(w2c, map_location="cuda")
+
+    position_imgs = position_imgs.to("cuda")
+    normal_imgs = normal_imgs.to("cuda")
+    mask_imgs = mask_imgs.to("cuda")
+    w2c = w2c.to("cuda")
 
     progress(0, desc="Handling geometry information...")
     silhouette = get_silhouette_image(position_imgs, normal_imgs, mask_imgs=mask_imgs, w2c=w2c, selected_view=selected_view)
@@ -291,6 +315,7 @@ def generate_image_condition(position_imgs, normal_imgs, mask_imgs, w2c, text_pr
             return condition, "SDXL condition generated successfully."
         elif model == "FLUX":
             # FLUX only supports depth control, not normal
+            raise NotImplementedError("FLUX model not supported in HF space, please delete it and use it locally")
             condition = generate_flux_condition(depth_img, text_prompt, mask, seed, edge_refinement=edge_refinement, progress=progress)
             return condition, "FLUX condition generated successfully (depth-only control)."
         else:

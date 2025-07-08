@@ -3,6 +3,7 @@ from functools import cache
 from typing import Dict, Union
 
 import numpy as np
+import spaces
 import torch
 import torch.nn.functional as F
 from einops import rearrange
@@ -15,8 +16,22 @@ from .rasterize import (NVDiffRasterizerContext,
                         rasterize_position_and_normal_maps,
                         render_geo_from_mesh,
                         render_rgb_from_texture_mesh_with_mask)
+from utils.file_utils import load_tensor_from_file
 
-CTX = NVDiffRasterizerContext('cuda', 'cuda')
+# Global variable to store the singleton context
+_CTX_INSTANCE = None
+
+@spaces.GPU
+def get_rasterizer_context():
+    """
+    Get the NVDiffRasterizer context using singleton pattern.
+    This ensures only one context is created and reused across the application.
+    """
+    global _CTX_INSTANCE
+    if _CTX_INSTANCE is None:
+        # Use string 'cuda' instead of torch.device to avoid early CUDA initialization
+        _CTX_INSTANCE = NVDiffRasterizerContext('cuda', 'cuda')
+    return _CTX_INSTANCE
 
 def setup_lights():
     """
@@ -24,6 +39,7 @@ def setup_lights():
     """
     raise NotImplementedError("setup_lights function is not implemented yet.")
 
+@spaces.GPU
 def render_views(mesh, texture, mvp_matrix, lights=None, img_size=(512, 512)) -> Image.Image:
     """
     Render the RGB color images of the mesh. The background will be transparent.
@@ -34,11 +50,22 @@ def render_views(mesh, texture, mvp_matrix, lights=None, img_size=(512, 512)) ->
     :param img_size: The size of the output image, a tuple (height, width).
     :return: A concatenated PIL Image.
     """
+    # If texture or mvp_matrix is a file path, load the tensor from file
+    if isinstance(texture, str):
+        texture = load_tensor_from_file(texture, map_location="cuda")
+    if isinstance(mvp_matrix, str):
+        mvp_matrix = load_tensor_from_file(mvp_matrix, map_location="cuda")
+    mesh = mesh.to("cuda")
+    texture = texture.to("cuda")
+    mvp_matrix = mvp_matrix.to("cuda")
+    
+    print("Trying to render views...")
+    ctx = get_rasterizer_context()
     if texture.shape[-1] != 3:
         texture = texture.permute(1, 2, 0)
     image_height, image_width = img_size
     rgb_cond, mask = render_rgb_from_texture_mesh_with_mask(
-            CTX, mesh, texture, mvp_matrix, image_height, image_width, torch.tensor([0.0, 0.0, 0.0], device='cuda'))
+            ctx, mesh, texture, mvp_matrix, image_height, image_width, torch.tensor([0.0, 0.0, 0.0], device=texture.device))
     
     if mvp_matrix.shape[0] == 0:
         return None
@@ -65,20 +92,24 @@ def render_views(mesh, texture, mvp_matrix, lights=None, img_size=(512, 512)) ->
     
     return concatenated_image
 
+@spaces.GPU
 def render_geo_views_tensor(mesh, mvp_matrix, img_size=(512, 512)) -> tuple[torch.Tensor, torch.Tensor]:
     """
     render the geometry information including position and normal from views that mvp matrix implies.
     """
+    ctx = get_rasterizer_context()
     image_height, image_width = img_size
-    position_images, normal_images, mask_images = render_geo_from_mesh(CTX, mesh, mvp_matrix, image_height, image_width)
+    position_images, normal_images, mask_images = render_geo_from_mesh(ctx, mesh, mvp_matrix, image_height, image_width)
     return position_images, normal_images, mask_images
 
+@spaces.GPU
 def render_geo_map(mesh, map_size=(1024, 1024)) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Render the geometry information including position and normal from UV parameterization.
     """
+    ctx = get_rasterizer_context()
     map_height, map_width = map_size
-    position_images, normal_images, mask = rasterize_position_and_normal_maps(CTX, mesh, map_height, map_width)
+    position_images, normal_images, mask = rasterize_position_and_normal_maps(ctx, mesh, map_height, map_width)
     # out_imgs = []
     # if mask.ndim == 4:
     #     mask = mask[0]
@@ -318,6 +349,7 @@ def _get_depth_noraml_map_with_mask(xyz_map, normal_map, mask, w2c, device="cuda
 
     return depth_map, normal_map, mask
 
+@spaces.GPU
 def get_silhouette_image(position_imgs, normal_imgs, mask_imgs, w2c, selected_view="First View") -> tuple[Image.Image, Image.Image]:
     """
     Get the silhouette image based on geometry image.

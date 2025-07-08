@@ -13,30 +13,23 @@
 # limitations under the License.
 
 import copy
-import math
-from typing import Any, Dict, Optional, Tuple, Union
 from functools import cache
+from typing import Any, Dict, Optional, Tuple, Union
 
-from einops import rearrange, repeat
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from diffusers.configuration_utils import ConfigMixin, register_to_config
-from diffusers.loaders import FromOriginalModelMixin, PeftAdapterMixin
 from diffusers.models import WanTransformer3DModel
 from diffusers.models.attention import FeedForward
 from diffusers.models.attention_processor import Attention
-from diffusers.models.cache_utils import CacheMixin
-from diffusers.models.embeddings import (PixArtAlphaTextProjection,
-                                         TimestepEmbedding, Timesteps,
-                                         get_1d_rotary_pos_embed)
-from diffusers.models.modeling_outputs import Transformer2DModelOutput
-from diffusers.models.modeling_utils import ModelMixin
+from diffusers.models.embeddings import get_1d_rotary_pos_embed
 from diffusers.models.normalization import FP32LayerNorm
 from diffusers.models.transformers.transformer_wan import \
     WanTimeTextImageEmbedding
 from diffusers.utils import (USE_PEFT_BACKEND, logging, scale_lora_layers,
                              unscale_lora_layers)
+from einops import rearrange, repeat
+from peft import LoraConfig
 
 
 class WanT2TexAttnProcessor2_0:
@@ -228,43 +221,6 @@ class WanRotaryPosEmbed(nn.Module):
         uv_freqs = torch.cat([uv_freqs_f, uv_freqs_h, uv_freqs_w], dim=-1).reshape(1, 1, uppf * upph * uppw, -1)
         return torch.cat([freqs, uv_freqs], dim=-2)
 
-# def pseudo_code(freqs, mv_tokens_shape, uv_tokens_shape, dimmension):
-#     """
-#     Input: 
-#         freqs: [S, D/2], S is the number of tokens, D is the dimension of tokens, 2 indicates Cos and Sin in original RoPE. 
-#         mv_tokens_shape: (mv_num_frames, mv_height, mv_width)
-#         uv_tokens_shape: (uv_num_frames, uv_height, uv_width)
-#         dimension: the dimension of tokens
-#     Output:
-#     """
-#     mpf, mph, mpw = mv_tokens_shape # mv_num_frames, mv_height, mv_width
-#     upf, uph, upw = uv_tokens_shape # uv_num_frames, uv_height, uv_width
-
-#     # 1. To evenly split the freqs into 3 parts
-#     freqs = freqs.split_with_sizes(
-#         [
-#             dimmension // 2 - 2 * (dimmension // 6),
-#             dimmension // 6,
-#             dimmension // 6,
-#         ],
-#         dim=1,
-#     )
-
-#     # 2. In time dimension, the freqs for UV are subsequent to the freqs for MV
-#     freqs_f = freqs[0][:mpf].view(mpf, 1, 1, -1).expand(mpf, mph, mpw, -1)
-#     uv_freqs_f = freqs[0][mpf:mpf+upf].view(upf, 1, 1, -1).expand(upf, uph, upw, -1)
-
-#     # 3. The freqs in height and width dimension are the same for mv and uv
-#     freqs_h = freqs[1][:mph].view(1, mph, 1, -1).expand(mpf, mph, mpw, -1)
-#     uv_freqs_h = freqs[1][:uph].view(1, uph, 1, -1).expand(upf, uph, upw, -1)
-#     freqs_w = freqs[2][:mpw].view(1, 1, mpw, -1).expand(mpf, mph, mpw, -1)
-#     uv_freqs_w = freqs[2][:upw].view(1, 1, upw, -1).expand(upf, uph, upw, -1)
-
-#     # 4. rearrange three 1D RoPEs into 3D RoPE in channel dimension
-#     mv_rope = torch.cat([freqs_f, freqs_h, freqs_w], dim=-1).reshape(mpf * mph * mpw, -1)
-#     uv_rope = torch.cat([uv_freqs_f, uv_freqs_h, uv_freqs_w], dim=-1).reshape(upf * uph * upw, -1)
-#     return torch.cat([mv_rope, uv_rope], dim=-2)
-
 class WanT2TexTransformerBlock(nn.Module):
     def __init__(
         self,
@@ -400,71 +356,104 @@ class WanT2TexTransformer3DModel(WanTransformer3DModel):
     """
     3D Transformer model for T2Tex.
     """
-    def __init__(self, original_model, use_causal_mask=False, addtional_qk_geo=False, randomly_init=False, **kwargs):
-        super(WanT2TexTransformer3DModel, self).__init__(**original_model.config)
-        if not randomly_init:
-            self.load_state_dict(original_model.state_dict(), strict=True)
-        self.addtional_qk_geo = addtional_qk_geo
-        if addtional_qk_geo:
-            raise ValueError("addtional_qk_geo did not work")
-            warn("addtional_qk_geo is set to True, this will drastically increase the memory usage and slow down the training, without significant performance gain.")
-
+    def __init__(self, 
+                 patch_size: Tuple[int] = (1, 2, 2),
+                 num_attention_heads: int = 40,
+                 attention_head_dim: int = 128,
+                 in_channels: int = 16,
+                 out_channels: int = 16,
+                 text_dim: int = 4096,
+                 freq_dim: int = 256,
+                 ffn_dim: int = 13824,
+                 num_layers: int = 40,
+                 cross_attn_norm: bool = True,
+                 qk_norm: Optional[str] = "rms_norm_across_heads",
+                 eps: float = 1e-6,
+                 image_dim: Optional[int] = None,
+                 added_kv_proj_dim: Optional[int] = None,
+                 rope_max_seq_len: int = 1024,
+                 **kwargs
+                ):
+        super(WanT2TexTransformer3DModel, self).__init__(
+            patch_size=patch_size,
+            num_attention_heads=num_attention_heads,
+            attention_head_dim=attention_head_dim,
+            in_channels=in_channels,
+            out_channels=out_channels,
+            text_dim=text_dim,
+            freq_dim=freq_dim,
+            ffn_dim=ffn_dim,
+            num_layers=num_layers,
+            cross_attn_norm=cross_attn_norm,
+            qk_norm=qk_norm,
+            eps=eps,
+            image_dim=image_dim,
+            added_kv_proj_dim=added_kv_proj_dim,
+            rope_max_seq_len=rope_max_seq_len
+        )
         # 1. Patch & position embedding
-        self.rope = WanRotaryPosEmbed(self.rope.attention_head_dim, self.rope.patch_size, self.rope.max_seq_len, addtional_qk_geo=addtional_qk_geo)
-        self.use_normal, self.use_position = kwargs.get("use_normal", True), kwargs.get("use_position", True)
-        if self.use_normal:
-            self.norm_patch_embedding = copy.deepcopy(self.patch_embedding)
-            # torch.nn.init.zeros_(self.norm_patch_embedding.weight.data)
-            # torch.nn.init.zeros_(self.norm_patch_embedding.bias.data)
-        if self.use_position:
-            self.pos_patch_embedding = copy.deepcopy(self.patch_embedding)
-            # torch.nn.init.zeros_(self.pos_patch_embedding.weight.data)
-            # torch.nn.init.zeros_(self.pos_patch_embedding.bias.data)
+        self.rope = WanRotaryPosEmbed(self.rope.attention_head_dim, self.rope.patch_size, self.rope.max_seq_len)
+        self.norm_patch_embedding = copy.deepcopy(self.patch_embedding)
+        self.pos_patch_embedding = copy.deepcopy(self.patch_embedding)
 
         # 2. Condition embeddings
-        inner_dim = original_model.config.num_attention_heads * original_model.config.attention_head_dim
+        inner_dim = num_attention_heads * attention_head_dim
         self.condition_embedder = WanTimeTaskTextImageEmbedding(
             original_model=self.condition_embedder,
             dim=inner_dim,
-            time_freq_dim=original_model.config.freq_dim,
+            time_freq_dim=freq_dim,
             time_proj_dim=inner_dim * 6,
-            text_embed_dim=original_model.config.text_dim,
-            image_embed_dim=original_model.config.image_dim,
-            randomly_init=randomly_init,
+            text_embed_dim=text_dim,
+            image_embed_dim=image_dim,
         )
 
         # 3. Transformer blocks
-        self.use_causal_mask = use_causal_mask
-        self.num_attention_heads = original_model.config.num_attention_heads
+        self.num_attention_heads = num_attention_heads
 
         block = WanT2TexTransformerBlock(
             inner_dim, 
-            original_model.config.ffn_dim, 
-            original_model.config.num_attention_heads, 
-            original_model.config.qk_norm, 
-            original_model.config.cross_attn_norm, 
-            original_model.config.eps, 
-            original_model.config.added_kv_proj_dim,
+            ffn_dim, 
+            num_attention_heads, 
+            qk_norm, 
+            cross_attn_norm, 
+            eps, 
+            added_kv_proj_dim,
         )
         self.blocks = None
         self.blocks = nn.ModuleList(
             [
                 copy.deepcopy(block)
-                for _ in range(original_model.config.num_layers)
+                for _ in range(num_layers)
             ]
         )
         self.scale_shift_table_uv = nn.Parameter(torch.randn(1, 2, inner_dim) / inner_dim**0.5)
-        if not randomly_init:
-            self.scale_shift_table_uv.data.copy_(self.scale_shift_table.data)
-            self.blocks.load_state_dict(original_model.blocks.state_dict(), strict=False)
-            for block in self.blocks:
-                block.attnuv.load_state_dict(block.attn1.state_dict())
-                block.scale_shift_table_uv.data.copy_(block.scale_shift_table.data)
-                block.normuv2.load_state_dict(block.norm2.state_dict())
-                block.ffnuv.load_state_dict(block.ffn.state_dict())
+        
+        # 4. Auto-configure LoRA adapter for SeqTex
+        self.configure_lora_adapter()
 
-        # 4. Output norm & projection
-        pass
+    def configure_lora_adapter(self, lora_rank: int = 128, lora_alpha: int = 64):
+        """
+        Configure LoRA adapter with custom settings or auto-configuration.
+        
+        Args:
+            lora_rank (int, optional): LoRA rank parameter, default (128)
+            lora_alpha (int, optional): LoRA alpha parameter, default (64)
+        """
+        # Get parameters from args, environment variables, or defaults
+        target_modules = [
+            "attn1.to_q", "attn1.to_k", "attn1.to_v", 
+            "attn1.to_out.0", "attn1.to_out.2",
+            "ffn.net.0.proj", "ffn.net.2"
+        ]
+        
+        lora_config = LoraConfig(
+            r=lora_rank,
+            lora_alpha=lora_alpha,
+            init_lora_weights=True,
+            target_modules=target_modules,
+        )
+        
+        self.add_adapter(lora_config)
 
     @cache
     def get_attention_bias(self, mv_length, uv_length):
@@ -521,23 +510,10 @@ class WanT2TexTransformer3DModel(WanTransformer3DModel):
         rotary_emb = self.rope(mv_hidden_states, uv_hidden_states)
 
         # Patchify
-        if self.use_normal and self.use_position:
-            mv_rgb_hidden_states, mv_pos_hidden_states, mv_norm_hidden_states = torch.chunk(mv_hidden_states, 3, dim=1)
-            uv_rgb_hidden_states, uv_pos_hidden_states, uv_norm_hidden_states = torch.chunk(uv_hidden_states, 3, dim=1)
-            mv_geometry_embedding = self.pos_patch_embedding(mv_pos_hidden_states) + self.norm_patch_embedding(mv_norm_hidden_states)
-            uv_geometry_embedding = self.pos_patch_embedding(uv_pos_hidden_states) + self.norm_patch_embedding(uv_norm_hidden_states)
-        elif self.use_normal:
-            mv_rgb_hidden_states, mv_norm_hidden_states = torch.chunk(mv_hidden_states, 2, dim=1)
-            uv_rgb_hidden_states, uv_norm_hidden_states = torch.chunk(uv_hidden_states, 2, dim=1)
-            mv_geometry_embedding = self.norm_patch_embedding(mv_norm_hidden_states)
-            uv_geometry_embedding = self.norm_patch_embedding(uv_norm_hidden_states)
-        elif self.use_position:
-            mv_rgb_hidden_states, mv_pos_hidden_states = torch.chunk(mv_hidden_states, 2, dim=1)
-            uv_rgb_hidden_states, uv_pos_hidden_states = torch.chunk(uv_hidden_states, 2, dim=1)
-            mv_geometry_embedding = self.pos_patch_embedding(mv_pos_hidden_states)
-            uv_geometry_embedding = self.pos_patch_embedding(uv_pos_hidden_states)
-        else:
-            raise ValueError("use_normal and use_position are both False, please set at least one of them to True.")
+        mv_rgb_hidden_states, mv_pos_hidden_states, mv_norm_hidden_states = torch.chunk(mv_hidden_states, 3, dim=1)
+        uv_rgb_hidden_states, uv_pos_hidden_states, uv_norm_hidden_states = torch.chunk(uv_hidden_states, 3, dim=1)
+        mv_geometry_embedding = self.pos_patch_embedding(mv_pos_hidden_states) + self.norm_patch_embedding(mv_norm_hidden_states)
+        uv_geometry_embedding = self.pos_patch_embedding(uv_pos_hidden_states) + self.norm_patch_embedding(uv_norm_hidden_states)
         
         mv_hidden_states = self.patch_embedding(mv_rgb_hidden_states)
         uv_hidden_states = self.patch_embedding(uv_rgb_hidden_states)
@@ -564,12 +540,6 @@ class WanT2TexTransformer3DModel(WanTransformer3DModel):
         if encoder_hidden_states_image is not None:
             encoder_hidden_states = torch.concat([encoder_hidden_states_image, encoder_hidden_states], dim=1)
 
-        # # Get attention bias
-        # if self.use_causal_mask:
-        #     # This may be gainless, because the patch embedding is not causal, which will leak information to MV
-        #     attn_bias = self.get_attention_bias(post_patch_num_frames * post_patch_height * post_patch_width,
-        #                                         post_uv_num_frames * post_uv_height * post_uv_width)
-        # else:
         attn_bias = None
 
         # 4. Transformer blocks

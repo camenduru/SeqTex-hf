@@ -1,17 +1,25 @@
+# This file uses nvdiffrast library, which is licensed under the NVIDIA Source Code License (1-Way Commercial).
+# nvdiffrast is available for non-commercial use (research or evaluation purposes only).
+# For commercial use, please contact NVIDIA for licensing: https://www.nvidia.com/en-us/research/inquiries/
+#
+# nvdiffrast copyright: Copyright (c) 2020, NVIDIA Corporation. All rights reserved.
+# Full license: https://github.com/NVlabs/nvdiffrast/blob/main/LICENSE.txt
+
+from typing import Tuple, Union
+
 import nvdiffrast.torch as dr
 import torch
-
-from torch import Tensor
 from jaxtyping import Float, Integer
-from typing import Union, Tuple
+from torch import Tensor
+
 
 class NVDiffRasterizerContext:
-    def __init__(self, context_type: str, device: torch.device) -> None:
+    def __init__(self, context_type: str, device) -> None:
         self.device = device
         self.ctx = self.initialize_context(context_type, device)
 
     def initialize_context(
-        self, context_type: str, device: torch.device
+        self, context_type: str, device
     ) -> Union[dr.RasterizeGLContext, dr.RasterizeCudaContext]:
         if context_type == "gl":
             return dr.RasterizeGLContext(device=device)

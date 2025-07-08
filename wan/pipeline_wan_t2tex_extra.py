@@ -1,19 +1,39 @@
-import copy
-from typing import Any, Callable, Dict, List, Optional, Union, Tuple
+# Copyright 2025 The Wan Team and The HuggingFace Team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
-from einops import rearrange
+import copy
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+
+import gradio as gr
 import regex as re
 import torch
-from diffusers.pipelines.wan.pipeline_wan import WanPipeline
+from diffusers.callbacks import MultiPipelineCallbacks, PipelineCallback
 from diffusers.pipelines.wan.pipeline_output import WanPipelineOutput
-from diffusers.callbacks import PipelineCallback, MultiPipelineCallbacks
+from diffusers.pipelines.wan.pipeline_wan import WanPipeline
 from diffusers.utils.torch_utils import randn_tensor
+from einops import rearrange
+from jaxtyping import Float
 from torch import Tensor
 from transformers import AutoTokenizer, UMT5EncoderModel
-from jaxtyping import Float
-import gradio as gr
+
 
 def get_sigmas(scheduler, timesteps, dtype=torch.float32, device="cuda"):
+    # Ensure device is available before using it
+    if isinstance(device, str) and device.startswith("cuda"):
+        if not torch.cuda.is_available():
+            device = "cpu"
+    
     sigmas = scheduler.sigmas.to(device=device, dtype=dtype)
     schedule_timesteps = scheduler.timesteps.to(device)
     timesteps = timesteps.to(device)
@@ -83,6 +103,8 @@ class WanT2TexPipeline(WanPipeline):
         negative_prompt_embeds: Optional[torch.Tensor] = None,
         output_type: Optional[str] = "np",
         return_dict: bool = True,
+        device: Optional[str] = "cuda",
+
         attention_kwargs: Optional[Dict[str, Any]] = None,
         callback_on_step_end: Optional[
             Union[Callable[[int, int, Dict], None], PipelineCallback, MultiPipelineCallbacks]
@@ -191,7 +213,8 @@ class WanT2TexPipeline(WanPipeline):
         self._current_timestep = None
         self._interrupt = False
 
-        device = self._execution_device
+        device = torch.device(device) if isinstance(device, str) else device
+        self.to(device)
 
         # 2. Define call parameters
         if prompt is not None and isinstance(prompt, str):

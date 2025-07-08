@@ -1,16 +1,16 @@
-import os
 import tempfile
 
+import gradio as gr
 import numpy as np
+import spaces
 import torch
 import trimesh
 import xatlas
 from PIL import Image
 
-import gradio as gr
-
 from .render_utils import (get_mvp_matrix, get_pure_texture, render_geo_map,
                            render_geo_views_tensor, render_views, setup_lights)
+from utils.file_utils import save_tensor_to_file
 
 
 class Mesh:
@@ -19,7 +19,7 @@ class Mesh:
         Initialize the Mesh object with a mesh file path.
         :param mesh_path: Path to the mesh file (e.g., .obj or .glb).
         """
-        self.device = device
+        self._device = device
         if mesh_path is not None:
             # Initialize _parts dictionary to store all parts
             self._parts = {}
@@ -91,11 +91,16 @@ class Mesh:
             progress(0.4, f"The model has SINGLE UV parameterization, no need to reparameterize.")
             self._vmapping = None  # No vmapping needed when not reparameterizing
     
+    @property
+    def device(self):
+        return self._device
+
     def to(self, device):
         """
         Move the mesh data to the specified device.
         :param device: The target device (e.g., 'cuda' or 'cpu').
         """
+        self._device = device
         self._v_pos = self._v_pos.to(device)
         self._t_pos_idx = self._t_pos_idx.to(device)
         if self._v_tex is not None:
@@ -104,6 +109,7 @@ class Mesh:
         if hasattr(self, '_vmapping') and self._vmapping is not None:
             self._vmapping = self._vmapping.to(device)
         self._v_normal = self._v_normal.to(device)
+        return self
 
     @property
     def has_multi_parts(self):
@@ -404,7 +410,12 @@ class Mesh:
                 texture_map = Image.fromarray(texture_map)
             assert type(texture_map) is Image.Image, "texture_map should be a PIL.Image"
             texture_map = texture_map.transpose(Image.FLIP_TOP_BOTTOM).convert("RGB")
-            material = trimesh.visual.texture.SimpleMaterial(image=texture_map)
+            material = trimesh.visual.material.PBRMaterial(
+                baseColorTexture=texture_map,
+                baseColorFactor=[255, 255, 255, 255],  # 设置为白色以避免颜色混合
+                metallicFactor=0.0,
+                roughnessFactor=1.0
+            )
         else:
             default_texture = Image.new("RGB", (1024, 1024), (200, 200, 200))
             material = trimesh.visual.texture.SimpleMaterial(image=default_texture)
@@ -445,6 +456,7 @@ class Mesh:
         return save_path
 
     @classmethod
+    @spaces.GPU(duration=30)
     def process(cls, mesh_file, uv_tool="xAtlas", y2z=True, y2x=False, z2x=False, upside_down=False, img_size=(512, 512), uv_size=(1024, 1024), device='cuda', progress=gr.Progress()):
         """
         Handle the mesh processing, which includes normalization, parts merging, and UV mapping. 
@@ -486,7 +498,15 @@ class Mesh:
         position_map, normal_map = render_geo_map(mesh)
 
         progress(1, f"Mesh processing completed.")
-        return position_map, normal_map, position_images, normal_images, mask_images.squeeze(-1), w2c, mesh, mvp_matrix, "Mesh processing completed."
+        position_map_path = save_tensor_to_file(position_map, prefix="position_map")
+        normal_map_path = save_tensor_to_file(normal_map, prefix="normal_map")
+        position_images_path = save_tensor_to_file(position_images, prefix="position_images")
+        normal_images_path = save_tensor_to_file(normal_images, prefix="normal_images")
+        mask_images_path = save_tensor_to_file(mask_images.squeeze(-1), prefix="mask_images")
+        w2c_path = save_tensor_to_file(w2c, prefix="w2c")
+        mvp_matrix_path = save_tensor_to_file(mvp_matrix, prefix="mvp_matrix")
+        # Return mesh instance as is
+        return position_map_path, normal_map_path, position_images_path, normal_images_path, mask_images_path, w2c_path, mesh.to("cpu"), mvp_matrix_path, "Mesh processing completed."
     
 
 if __name__ == '__main__':
